@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.32.1](https://github.com/reeval-ai/reeval/compare/v0.32.0...v0.32.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **antigravity:** bump agy to 1.5.23 and map new built-in tools ([#1181](https://github.com/reeval-ai/reeval/issues/1181)) ([559e5da](https://github.com/reeval-ai/reeval/commit/559e5da8cc594c8488f7eb43757c3bff6c647272))
+* **ci:** replace removed --profile flag with --suite ([#1172](https://github.com/reeval-ai/reeval/issues/1172)) ([d6f023f](https://github.com/reeval-ai/reeval/commit/d6f023f09019513f831706a2e5288aaea9e30567))
+* **cli:** match bare eval names against case-based evals ([#1173](https://github.com/reeval-ai/reeval/issues/1173)) ([73c403f](https://github.com/reeval-ai/reeval/commit/73c403f2ab1c48dc7fe097e19a9a72812826fd91))
+* **goose:** bump Goose to 1.61.1 and handle extensionless tool calls ([#1178](https://github.com/reeval-ai/reeval/issues/1178)) ([601e00d](https://github.com/reeval-ai/reeval/commit/601e00d0f81c4fdf6fd7104552f6712348ba23d8))
+* **opencode:** bump @opencode/cli to 2.4.4 and adapt to Interactions API ([#1183](https://github.com/reeval-ai/reeval/issues/1183)) ([71a570d](https://github.com/reeval-ai/reeval/commit/71a570dc058efa0c65683cd1dd8017d2c9e7070a))
+* resolve Node 22.16/24 SQLite bindings, macOS test regressions, and timing flakes ([#1163](https://github.com/reeval-ai/reeval/issues/1163)) ([aba5280](https://github.com/reeval-ai/reeval/commit/aba5280b43a1ac23f754b47ee0ee996e4972e2b5))
+* **types:** make secret.fromEnv() assignable to provider credential types ([#1171](https://github.com/reeval-ai/reeval/issues/1171)) ([ec74aa3](https://github.com/reeval-ai/reeval/commit/ec74aa3db2ce9f6bce42c6147cd4e5161dd87dc0))
+
 ## [0.32.0](https://github.com/reeval-ai/reeval/compare/v0.31.0...v0.32.0) (2026-12-03)
 
 
