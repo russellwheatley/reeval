@@ -75,7 +75,7 @@ function recordSession(repo: string, id: string, day: string): void {
             type: 'tool_use',
             id: `${id}-a`,
             name: 'Bash',
-            input: { command: `gh pr view ${id.length} --repo acme/thing` },
+            input: { command: `gh pr view ${id.length} --repo acme/thing`, timeout: 300_000 },
           },
         ],
       },
@@ -131,7 +131,7 @@ describe('dashboard boxes', () => {
     const boxes = buildDashboardBoxes(snap.report)
     assert.deepEqual(
       boxes.map((b) => b.id),
-      ['sessions', 'friction', 'thrash', 'longTurns', 'tokens', 'context'],
+      ['sessions', 'friction', 'thrash', 'oneShot', 'longTurns', 'tokens', 'context'],
     )
     const byId = Object.fromEntries(boxes.map((b) => [b.id, b]))
 
@@ -140,6 +140,7 @@ describe('dashboard boxes', () => {
       ['2026-12-02', '2026-12-01'],
     )
     assert.equal(byId.sessions?.rows[0]?.sessionId, 'sess-bbbb')
+    assert.match(byId.sessions?.summary ?? '', /median 3m 10s active/)
 
     const friction = byId.friction?.rows[0]
     assert.equal(friction?.cells[2], 'gh pr view <arg> --repo <arg>')
@@ -178,7 +179,7 @@ describe('dashboard rendering', () => {
         assert.ok(stripAnsi(l.text).length <= width, `too wide: ${l.text}`)
       }
       const perBox = DASHBOARD_BOX_ROWS + 4
-      const rowsOfBoxes = width >= 110 ? 3 : 6
+      const rowsOfBoxes = width >= 110 ? 4 : 7
       assert.equal(lines.length, perBox * rowsOfBoxes)
       assert.ok(lines[0]?.text.includes('1 Session log'))
       // Colors on: same visible layout.
@@ -209,7 +210,12 @@ describe('dashboard rendering', () => {
 })
 
 describe('reduceDashboardKey', () => {
-  const boxes = buildDashboardBoxes(loadTuiSnapshot({ cwd: makeRepo() }).report)
+  // The suite body runs before `beforeEach` sets REEVAL_SESSIONS_DB, so name a DB of its own.
+  const dbDir = mkdtempSync(join(tmpdir(), 'reeval-dashboard-db-'))
+  dirs.push(dbDir)
+  const boxes = buildDashboardBoxes(
+    loadTuiSnapshot({ cwd: makeRepo(), dbPath: join(dbDir, 'sessions.db') }).report,
+  )
   const step = (s: DashboardState, key: Parameters<typeof reduceDashboardKey>[2]) => {
     const a = reduceDashboardKey(s, boxes, key)
     assert.equal(a.kind, 'state')
@@ -223,12 +229,13 @@ describe('reduceDashboardKey', () => {
     s = step(s, { input: '', rightArrow: true, columns: 140 })
     assert.equal(s.box, 'friction', 'no wrap past the right edge')
     s = step(s, { input: '', downArrow: true, columns: 140 })
-    assert.equal(s.box, 'longTurns')
+    assert.equal(s.box, 'oneShot')
     s = step(s, { input: '', leftArrow: true, columns: 140 })
     assert.equal(s.box, 'thrash')
     s = step(s, { input: '', downArrow: true, columns: 140 })
     s = step(s, { input: '', downArrow: true, columns: 140 })
-    assert.equal(s.box, 'tokens', 'stops at the last row')
+    s = step(s, { input: '', downArrow: true, columns: 140 })
+    assert.equal(s.box, 'context', 'stops at the last row')
     s = step(s, { input: '2', columns: 140 })
     assert.equal(s.box, 'friction')
   })
@@ -378,7 +385,7 @@ describe('dashboard review fixes', () => {
   test('the selection and expanded rows follow their items when rows reorder', () => {
     const snap = loadTuiSnapshot({ cwd: recordedRepo() })
     let st = createInitialTuiState(snap)
-    st = press(st, { input: '5' }, { input: '', return: true }, { input: '', downArrow: true })
+    st = press(st, { input: '6' }, { input: '', return: true }, { input: '', downArrow: true })
     const selected = st.dashboard.row
     st = press(st, { input: '', rightArrow: true })
     assert.ok(selected && st.dashboard.expanded.has(selected))

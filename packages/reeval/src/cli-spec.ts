@@ -97,6 +97,8 @@ export const FLAGS = {
   revoke: { type: 'string' },
   grader: { type: 'string', multiple: true },
   since: { type: 'string' },
+  period: { type: 'string' },
+  compare: { type: 'boolean' },
   at: { type: 'string' },
   original: { type: 'boolean' },
   regrades: { type: 'boolean' },
@@ -108,6 +110,9 @@ export const FLAGS = {
   spec: { type: 'string' },
   'no-interactive': { type: 'boolean' },
   markdown: { type: 'boolean' },
+  from: { type: 'string' },
+  to: { type: 'string' },
+  remove: { type: 'boolean' },
 } as const satisfies Record<string, FlagSpec>
 
 export type FlagName = keyof typeof FLAGS
@@ -754,7 +759,18 @@ export const COMMANDS: Record<string, CommandSpec> = {
     },
   },
   sessions: {
-    flags: ['since', 'harness', 'spec', 'plain', 'no-interactive', 'markdown', 'json', 'verbose'],
+    flags: [
+      'since',
+      'period',
+      'compare',
+      'harness',
+      'spec',
+      'plain',
+      'no-interactive',
+      'markdown',
+      'json',
+      'verbose',
+    ],
     positionals: 0,
     group: 'Studio and agents',
     usage: 'sessions',
@@ -763,6 +779,14 @@ export const COMMANDS: Record<string, CommandSpec> = {
       'Inspect recorded Claude Code and Cursor sessions (opens interactive TUI on TTY, or static report non-TTY)',
     options: [
       { flags: '--since <duration>', help: 'Only sessions in the last duration, e.g. 7d' },
+      {
+        flags: '--period <name>',
+        help: 'Only sessions started in today, 7d, 30d, month (local days) or all (default)',
+      },
+      {
+        flags: '--compare',
+        help: 'Compare the period (default 7d) or --since window with the one before, cut to the same elapsed time',
+      },
       { flags: '--harness <name>', help: 'Only claude-code or cursor' },
       { flags: '--spec <name|path>', help: 'Evaluate sessions against a telemetry spec' },
       { flags: '--plain', help: 'Print the static text report instead of the live TUI' },
@@ -805,6 +829,27 @@ export const COMMANDS: Record<string, CommandSpec> = {
           { flags: '--claude-code', help: 'Remove hooks from Claude Code only', hidden: true },
           { flags: '--cursor', help: 'Remove hooks from Cursor only', hidden: true },
           { flags: '--dry-run', help: 'Show what would be removed without modifying files' },
+          { flags: '--json', help: 'Output as JSON' },
+        ],
+      },
+      'cursor-usage': {
+        flags: ['download', 'from', 'to', 'remove', 'json'],
+        positionals: 1,
+        usage: 'sessions cursor-usage [csv]',
+        summary: "Import Cursor's billed usage export to check recorded Cursor usage against",
+        description:
+          "Import Cursor's billed usage export (Export CSV on cursor.com/dashboard/usage), or download it with --download, so reeval sessions shows billed and recorded Cursor totals side by side",
+        options: [
+          {
+            flags: '--download',
+            help: "Download the export with the Cursor app's session (macOS may ask to unlock it)",
+          },
+          {
+            flags: '--from <date>',
+            help: 'Start of the window the export covers, e.g. 2026-11-01',
+          },
+          { flags: '--to <date>', help: 'End of the window the export covers (default: now)' },
+          { flags: '--remove', help: 'Delete the stored export' },
           { flags: '--json', help: 'Output as JSON' },
         ],
       },

@@ -3,6 +3,7 @@
 import { existsSync } from 'node:fs'
 import { formatDuration, plural } from '../text.ts'
 import { type Colors, stripAnsi } from '../ui/colors.ts'
+import { formatCursorUsageLines } from './cursor-usage.ts'
 import {
   listEventsForSessions,
   listRepoRoots,
@@ -19,6 +20,27 @@ import {
   summarizeShellProgram,
   synthesizeFallbackTitle,
 } from './paths.ts'
+import {
+  activeTimeUnknownNote,
+  COMPARE_CHANGE_NOTE,
+  COMPARE_SPAN_NOTE,
+  comparePeriods,
+  cyclePeriod,
+  formatMetricDelta,
+  formatMetricValue,
+  formatWindowEdge,
+  metricTrend,
+  type PeriodComparison,
+  type PeriodWindow,
+  previousWindow,
+  SESSION_PERIODS,
+  type SessionPeriod,
+  type SessionsScope,
+  sameScope,
+  scopeWindow,
+  thinSample,
+  windowReportOptions,
+} from './period.ts'
 import { buildSessionsReport, type SessionsReport } from './report.ts'
 import { snapshotContext } from './snapshot.ts'
 import { loadRepoSpecs, resolveSpec } from './spec.ts'
@@ -103,6 +125,11 @@ export type TuiThread = {
   endedAt: string | null
   updatedAt: string
   durationMs: number | null
+  /**
+   * `active` when `durationMs` is the session's active time, `elapsed` for a live session not yet
+   * recorded, whose time is its wall-clock span so far.
+   */
+  durationKind: 'active' | 'elapsed'
   gitBranch: string | null
   gitSha: string | null
   turns: number
@@ -141,7 +168,13 @@ export type TuiSnapshot = {
   /** Every repository with recorded sessions that still exists on disk, most recent first. */
   projects: TuiProject[]
   refreshedAt: string
-  sinceLabel: string | null
+  /** The period or `--since` window loaded, and its range. */
+  scope: SessionsScope
+  window: PeriodWindow
+  /** Whether the previous period was loaded for the compare view. */
+  compare: boolean
+  /** The window against the one before it; null unless `compare` and the scope has one. */
+  comparison: PeriodComparison | null
   harnessFilter: SessionHarness | null
   active: TuiThread[]
   historic: TuiThread[]
@@ -182,6 +215,10 @@ export type TuiState = {
   overviewSort: OverviewSortState
   overviewScroll: number
   dashboard: DashboardState
+  /** The period chosen with `t`/`T`; the app reloads when it differs from the snapshot's. */
+  scope: SessionsScope
+  /** Whether the dashboard shows the compare view (`c`) in place of its boxes. */
+  compare: boolean
   /** The repo under the cursor in the open project switcher, or null when it is closed. */
   projectPicker: string | null
   /** A project chosen in the switcher, for the app to load; null once loaded. */
@@ -655,6 +692,7 @@ function buildThreadFromRecord(
     endedAt: isLive ? null : session.endedAt,
     updatedAt,
     durationMs: session.durationMs,
+    durationKind: 'active',
     gitBranch: session.gitBranch,
     gitSha: session.gitSha,
     turns,
@@ -749,7 +787,10 @@ function buildThreadFromSpoolOnly(
     preCompacts: 0,
     updatedAt: mtimeIso,
   }
-  return buildThreadFromRecord(syntheticRecord, deduped, snapshotByPath, true)
+  return {
+    ...buildThreadFromRecord(syntheticRecord, deduped, snapshotByPath, true),
+    durationKind: 'elapsed',
+  }
 }
 
 /**
@@ -760,8 +801,10 @@ export function loadTuiSnapshot(options: {
   cwd: string
   dbPath?: string
   env?: NodeJS.ProcessEnv
-  sinceIso?: string
-  sinceLabel?: string
+  /** Which sessions to load; every session when omitted. */
+  scope?: SessionsScope
+  /** Also load the previous period for the compare view. */
+  compare?: boolean
   harness?: SessionHarness
   specRef?: string
   nowMs?: number
@@ -769,17 +812,25 @@ export function loadTuiSnapshot(options: {
   const repoRoot = resolveRepoRoot(options.cwd)
   const dbPath = options.dbPath ?? sessionsDbPath(options.env)
   const nowMs = options.nowMs ?? Date.now()
+  const scope: SessionsScope = options.scope ?? { period: 'all' }
+  const window = scopeWindow(scope, new Date(nowMs))
+  const sinceIso = window.from ?? undefined
 
   // `buildSessionsReport` also drains pending Cursor spools into SQLite without deleting them.
-  const report = buildSessionsReport({
-    cwd: repoRoot,
-    dbPath,
-    ...(options.env ? { env: options.env } : {}),
-    ...(options.sinceIso ? { sinceIso: options.sinceIso } : {}),
-    ...(options.sinceLabel ? { sinceLabel: options.sinceLabel } : {}),
-    ...(options.harness ? { harness: options.harness } : {}),
-    ...(options.specRef ? { specRef: options.specRef } : {}),
-  })
+  const reportFor = (w: PeriodWindow) =>
+    buildSessionsReport({
+      cwd: repoRoot,
+      dbPath,
+      ...(options.env ? { env: options.env } : {}),
+      ...windowReportOptions(scope, w),
+      ...(options.harness ? { harness: options.harness } : {}),
+      ...(options.specRef ? { specRef: options.specRef } : {}),
+    })
+  const report = reportFor(window)
+  const previous = options.compare ? previousWindow(scope, new Date(nowMs)) : null
+  const comparison = previous
+    ? comparePeriods({ window: previous, report: reportFor(previous) }, { window, report })
+    : null
 
   const liveSpools = listLiveSpools(repoRoot).filter(
     (s) => !options.harness || s.harness === options.harness,
@@ -798,7 +849,7 @@ export function loadTuiSnapshot(options: {
     try {
       projects = listRepoRoots(db).filter((p) => p.repoRoot === repoRoot || existsSync(p.repoRoot))
       sessions = listSessions(db, repoRoot, {
-        ...(options.sinceIso ? { sinceIso: options.sinceIso } : {}),
+        ...(sinceIso ? { sinceIso } : {}),
         ...(options.harness ? { harness: options.harness } : {}),
       })
       eventsBySession = listEventsForSessions(
@@ -845,7 +896,7 @@ export function loadTuiSnapshot(options: {
   // Include active spool-only threads (e.g. a brand-new Claude Code session mid-turn before Stop).
   for (const spool of liveSpools) {
     if (seenIds.has(spool.sessionId)) continue
-    if (options.sinceIso && spool.mtimeMs < Date.parse(options.sinceIso)) continue
+    if (sinceIso && spool.mtimeMs < Date.parse(sinceIso)) continue
     active.push(buildThreadFromSpoolOnly(repoRoot, spool, snapshotByPath, fallbackBranch))
   }
 
@@ -860,7 +911,10 @@ export function loadTuiSnapshot(options: {
     repoRoot,
     projects,
     refreshedAt: new Date(nowMs).toISOString(),
-    sinceLabel: options.sinceLabel ?? null,
+    scope,
+    window,
+    compare: !!options.compare,
+    comparison,
     harnessFilter: options.harness ?? null,
     active,
     historic,
@@ -1204,6 +1258,8 @@ export function createInitialTuiState(snapshot: TuiSnapshot, tab: TuiTab = 'dash
     overviewSort: { ...DEFAULT_OVERVIEW_SORT },
     overviewScroll: 0,
     dashboard: initialDashboardState(),
+    scope: snapshot.scope,
+    compare: snapshot.compare,
     projectPicker: null,
     requestedRepoRoot: null,
     returnToDashboard: false,
@@ -1306,6 +1362,15 @@ export function reduceTuiKey(state: TuiState, key: TuiKeyEvent): TuiState {
   if (!state.searchActive && key.input === 'p') {
     return { ...state, projectPicker: state.snapshot.repoRoot }
   }
+  if (!state.searchActive && (key.input === 't' || key.input === 'T')) {
+    const current = 'period' in state.scope ? state.scope.period : null
+    return { ...state, scope: { period: cyclePeriod(current, key.input === 't' ? 1 : -1) } }
+  }
+  if (!state.searchActive && key.input === 'c') {
+    return state.compare && state.tab === 'dashboard'
+      ? { ...state, compare: false }
+      : { ...state, compare: true, tab: 'dashboard', detailSessionId: null }
+  }
   const next = reduceTuiKeyInner(state, key)
   // A thread opened from the dashboard goes back there once its detail view closes.
   if (
@@ -1372,6 +1437,9 @@ function reduceTuiKeyInner(state: TuiState, key: TuiKeyEvent): TuiState {
     return { ...state, tab: 'threads', detailSessionId: null, searchActive: true }
   }
 
+  if (state.tab === 'dashboard' && state.compare) {
+    return key.escape ? { ...state, compare: false } : state
+  }
   if (state.tab === 'dashboard') {
     const action = reduceDashboardKey(
       state.dashboard,
@@ -1634,6 +1702,10 @@ function reduceTuiKeyInner(state: TuiState, key: TuiKeyEvent): TuiState {
 
 const formatNum = (n: number) => n.toLocaleString('en-US')
 
+/** A thread's duration with what it measures: `4m 10s active`, or `—` when it's unknown. */
+const threadDuration = (t: TuiThread): string =>
+  t.durationMs === null ? '—' : `${formatShortDuration(t.durationMs)} ${t.durationKind}`
+
 export const formatShortDuration = (ms: number | null): string => {
   if (ms === null || ms < 0) return '—'
   if (ms < 1000) return `${Math.round(ms)}ms`
@@ -1715,7 +1787,7 @@ export function renderTuiFrame(
   const totalVisible = active.length + historic.length
 
   const scopeParts = [
-    state.snapshot.sinceLabel ? `since ${state.snapshot.sinceLabel}` : null,
+    state.snapshot.window.label,
     state.snapshot.harnessFilter ? `harness=${state.snapshot.harnessFilter}` : null,
   ].filter(Boolean)
   const scope = scopeParts.length ? ` (${scopeParts.join(', ')})` : ''
@@ -1747,7 +1819,7 @@ export function renderTuiFrame(
   const breadcrumb = detailThread
     ? `   ${c.dim('›')} ${c.bold(clip(detailThread.title, Math.max(18, width - 40)))}`
     : ''
-  const tabLine = `  ${dashboardTab}    ${threadsTab}    ${overviewTab}${breadcrumb}`
+  const tabLine = `  ${dashboardTab}    ${threadsTab}    ${overviewTab}${breadcrumb || `    ${renderPeriodStrip(state.scope, c)}`}`
 
   // Line 3: De-squashed crisp summary metrics with clear label vs value contrast.
   // Unread count is strictly neutral/informational (progressive disclosure means 0 reads is normal).
@@ -1785,12 +1857,16 @@ export function renderTuiFrame(
   if (state.projectPicker !== null) {
     body = renderProjectPicker(state, state.projectPicker, width, c)
     footerHint = '↑↓ move  ·  Enter switch  ·  Esc close  ·  q quit'
+  } else if (state.tab === 'dashboard' && state.compare) {
+    body = renderCompareLines(state, width, c)
+    footerHint =
+      't/T period  ·  c/Esc close compare  ·  p project  ·  Tab threads  ·  r refresh  ·  q quit'
   } else if (state.tab === 'dashboard') {
     body = renderDashboardLines(state.dashboard, buildDashboardBoxes(r), width, c)
     footerHint =
       state.dashboard.open === null
-        ? '↑↓←→ move  ·  Enter open  ·  1-6 box  ·  p project  ·  Tab threads  ·  r refresh  ·  q quit'
-        : '↑↓ move  ·  → details  ·  Enter open session  ·  ← back  ·  p project  ·  q quit'
+        ? '↑↓←→ move  ·  Enter open  ·  1-7 box  ·  t/T period  ·  c compare  ·  p project  ·  Tab threads  ·  r refresh  ·  q quit'
+        : '↑↓ move  ·  → details  ·  Enter open session  ·  ← back  ·  t/T period  ·  p project  ·  q quit'
   } else if (state.tab === 'overview') {
     body = renderOverviewLines(state, width, c)
     footerHint =
@@ -1816,9 +1892,125 @@ export function renderTuiFrame(
       : `↑↓ move  ·  ${stepHint}  ·  ← close  ·  / search  ·  p project  ·  Tab overview  ·  r refresh  ·  q quit`
   }
 
-  const footer = [c.dim('─'.repeat(Math.min(width, 120))), `  ${c.dim(footerHint)}`]
+  const footer = [
+    c.dim('─'.repeat(Math.min(width, 120))),
+    `  ${c.dim(fitHints(footerHint, width - 2))}`,
+  ]
 
   return { header, body, footer }
+}
+
+const HINT_SEP = '  ·  '
+
+/** Key hints a narrow footer drops, in this order, so the ones left (and `q quit`) aren't cut. */
+const OPTIONAL_HINTS = [
+  '1-7 box',
+  '1-4 section',
+  'g/G top/end',
+  'r refresh',
+  'Tab threads',
+  'Tab overview',
+  'Tab dashboard',
+  'PgUp/PgDn scroll',
+  'p project',
+]
+
+function fitHints(hint: string, room: number): string {
+  let parts = hint.split(HINT_SEP)
+  for (const drop of OPTIONAL_HINTS) {
+    if (parts.join(HINT_SEP).length <= room) break
+    parts = parts.filter((p) => p !== drop)
+  }
+  return parts.join(HINT_SEP)
+}
+
+const PERIOD_TABS: Record<SessionPeriod, string> = {
+  today: 'Today',
+  '7d': '7d',
+  '30d': '30d',
+  month: 'Month',
+  all: 'All',
+}
+
+/** `Today  7d  [30d]  Month  All`, the chosen period highlighted; a `--since` window leads. */
+function renderPeriodStrip(scope: SessionsScope, c: Colors): string {
+  const active = 'period' in scope ? scope.period : null
+  const parts = SESSION_PERIODS.map((p) =>
+    p === active ? c.bold(c.brand(`[${PERIOD_TABS[p]}]`)) : c.muted(PERIOD_TABS[p]),
+  )
+  if ('sinceMs' in scope) parts.unshift(c.bold(c.brand(`[since ${scope.sinceLabel}]`)))
+  return parts.join(' ')
+}
+
+/** The compare view: the chosen period beside the one before it, with each change. */
+function renderCompareLines(state: TuiState, width: number, c: Colors): RenderedLine[] {
+  const snap = state.snapshot
+  if (!snap.compare || !sameScope(snap.scope, state.scope)) {
+    return [{ text: '' }, { text: `  ${c.dim('Loading the comparison…')}` }]
+  }
+  const cmp = snap.comparison
+  if (!cmp) {
+    return [
+      { text: '' },
+      { text: `  ${c.muted(`${snap.window.label} has no period before it to compare with.`)}` },
+      { text: `  ${c.dim('Press t to pick today, 7d, 30d or this month.')}` },
+    ]
+  }
+  // A sample's label, range and counts share a line while they fit, then wrap onto their own.
+  const sampleLines = (tag: string, s: PeriodComparison['a']): RenderedLine[] => {
+    const parts = [
+      c.bold(s.label),
+      c.muted(`${formatWindowEdge(s.from)} → ${formatWindowEdge(s.to)}`),
+      c.dim(
+        `${plural(s.sessions, 'session')} · ${plural(s.turns, 'timed turn')} · ${s.toolCalls.toLocaleString('en-US')} tool calls`,
+      ),
+    ]
+    const lines = [`  ${c.bold(tag)}  ${parts[0]}`]
+    for (const part of parts.slice(1)) {
+      const joined = `${lines.at(-1)}  ${part}`
+      if (stripAnsi(joined).length <= width) lines[lines.length - 1] = joined
+      else lines.push(`     ${part}`)
+    }
+    return lines.map((text) => ({ text }))
+  }
+  const rows = cmp.metrics.map((m) => ({
+    cells: [m.label, formatMetricValue(m, m.a), formatMetricValue(m, m.b), formatMetricDelta(m)],
+    trend: metricTrend(m),
+  }))
+  const widthsFor = (head: string[]) =>
+    head.map((h, i) => Math.max(h.length, ...rows.map((r) => (r.cells[i] ?? '').length)))
+  const named = ['', cmp.a.label, cmp.b.label, 'Change']
+  const fits = widthsFor(named).reduce((sum, w) => sum + w + 3, -1) <= width
+  const head = fits ? named : ['', 'A', 'B', 'Change']
+  const widths = widthsFor(head)
+  const cell = (text: string, i: number) =>
+    i === 0 ? text.padEnd(widths[i] ?? 0) : text.padStart(widths[i] ?? 0)
+  const lines: RenderedLine[] = [
+    { text: '' },
+    { text: `  ${c.bold(c.brand(`${cmp.b.label} vs ${cmp.a.label}`))}` },
+    ...sampleLines('A', cmp.a),
+    ...sampleLines('B', cmp.b),
+    { text: '' },
+    { text: `  ${c.dim(head.map(cell).join('   '))}` },
+  ]
+  for (const row of rows) {
+    const [label, a, b, change] = row.cells.map(cell) as [string, string, string, string]
+    const tinted =
+      row.trend === 'good' ? c.green(change) : row.trend === 'bad' ? c.red(change) : change
+    lines.push({ text: `  ${label}   ${c.muted(a)}   ${c.bold(b)}   ${tinted}` })
+  }
+  lines.push({ text: '' })
+  const note = (text: string, tint: (s: string) => string) => {
+    for (const line of wrapText(text, width - 2)) lines.push({ text: `  ${tint(line)}` })
+  }
+  if (thinSample(cmp)) {
+    note('⚠ Few sessions on one side: read the changes as noise, not a trend.', c.yellow)
+  }
+  const unknown = activeTimeUnknownNote(cmp)
+  if (unknown) note(unknown, c.yellow)
+  note(COMPARE_SPAN_NOTE, c.dim)
+  note(COMPARE_CHANGE_NOTE, c.dim)
+  return lines
 }
 
 function renderThreadsLines(
@@ -1857,7 +2049,7 @@ function renderThreadsLines(
       const meta = [
         plural(t.turns, 'turn'),
         plural(t.toolCalls, 'tool'),
-        formatShortDuration(t.durationMs),
+        threadDuration(t),
         t.lazyTokensRead > 0 ? `~${formatNum(t.lazyTokensRead)} tok read` : null,
       ]
         .filter(Boolean)
@@ -2221,7 +2413,7 @@ function renderExpandedThread(t: TuiThread, width: number, c: Colors): RenderedL
 
   if (entries.length > 0) {
     const startClock = formatClockHHMM(t.startedAt)
-    const durPart = t.durationMs !== null ? ` · ${formatShortDuration(t.durationMs)} total` : ''
+    const durPart = t.durationMs !== null ? ` · ${threadDuration(t)}` : ''
     out.push({ text: '', itemId: t.sessionId })
     out.push({
       text: `${pad}${c.bold('Timeline')} ${c.dim(`(${plural(eventCount, 'event')}${durPart} · started ${startClock})`)}`,
@@ -2266,7 +2458,7 @@ function renderThreadDetailView(
   const liveTag = t.isLive ? ` ${c.green('LIVE')}` : ''
   const out: RenderedLine[] = [
     {
-      text: `${pad}${harnessBadge}${liveTag} ${c.bold(clip(t.title, Math.max(20, width - 26)))}  ${c.dim(`${plural(t.turns, 'turn')} · ${plural(t.toolCalls, 'tool')} · ${formatShortDuration(t.durationMs)}`)}`,
+      text: `${pad}${harnessBadge}${liveTag} ${c.bold(clip(t.title, Math.max(20, width - 26)))}  ${c.dim(`${plural(t.turns, 'turn')} · ${plural(t.toolCalls, 'tool')} · ${threadDuration(t)}`)}`,
     },
     ...renderThreadMetaLines(t, `${pad}  `, width, c, {
       unreadCap: bodyHeight >= 28 ? DETAIL_UNREAD_CAP : 0,
@@ -2278,7 +2470,7 @@ function renderThreadDetailView(
   const entries = buildTimelineEntries(t)
   const eventCount = entries.filter((e) => e.kind === 'event').length
   const startClock = formatClockHHMM(t.startedAt)
-  const durPart = t.durationMs !== null ? ` · ${formatShortDuration(t.durationMs)} total` : ''
+  const durPart = t.durationMs !== null ? ` · ${threadDuration(t)}` : ''
 
   if (entries.length === 0) {
     out.push({
@@ -2354,6 +2546,16 @@ function renderThreadDetailView(
   return out
 }
 
+/** Cursor's billed usage beside recorded usage, and why the last download failed, if it did. */
+function cursorUsageOverviewLines(r: SessionsReport, c: Colors): string[] {
+  if (!r.cursorUsage) return []
+  return [
+    '',
+    `  ${c.bold(c.brand('Cursor billed vs recorded'))}`,
+    ...formatCursorUsageLines(r.cursorUsage, c).map((line) => `            ${line}`),
+  ]
+}
+
 function renderOverviewLines(state: TuiState, width: number, c: Colors): RenderedLine[] {
   const r = state.snapshot.report
   const lines: RenderedLine[] = []
@@ -2361,6 +2563,7 @@ function renderOverviewLines(state: TuiState, width: number, c: Colors): Rendere
 
   if (r.totalSessions === 0 && state.snapshot.active.length === 0) {
     push(`  ${c.muted('No sessions recorded yet. Run `reeval sessions init` to install hooks.')}`)
+    for (const line of cursorUsageOverviewLines(r, c)) push(line)
     return lines
   }
 
@@ -2387,7 +2590,7 @@ function renderOverviewLines(state: TuiState, width: number, c: Colors): Rendere
       ? `  ${c.dim('·')}  ${c.dim('Cost')} ${c.green(`$${r.totalCostUsd.toFixed(3)}`)}`
       : ''
   push(
-    `  ${c.bold(c.brand('Summary'))}   ${c.dim('Sessions')} ${c.bold(String(r.totalSessions))}${harnessLine ? `  ${c.dim('[')}${harnessLine}${c.dim(']')}` : ''}  ${c.dim('·')}  ${c.dim('Median')} ${c.bold(plural(r.medianTurns, 'turn'))}${r.medianDurationMs !== null ? `, ${c.bold(formatDuration(r.medianDurationMs))}` : ''}`,
+    `  ${c.bold(c.brand('Summary'))}   ${c.dim('Sessions')} ${c.bold(String(r.totalSessions))}${harnessLine ? `  ${c.dim('[')}${harnessLine}${c.dim(']')}` : ''}  ${c.dim('·')}  ${c.dim('Median')} ${c.bold(plural(r.medianTurns, 'turn'))}${r.medianDurationMs !== null ? `, ${c.bold(formatDuration(r.medianDurationMs))} active` : ''}`,
   )
   push(
     `            ${c.dim('Tools')} ${c.bold(formatNum(r.totalToolCalls))}  ${errPctColor(`(${plural(r.totalToolErrors, 'error')}, ${r.toolErrorRatePct}%)`)}${costPart}  ${c.dim('·')}  ${c.dim('Bundles')} ${c.muted(`${r.contextTokens.distinctBundleHashes} distinct`)}${r.contextTokens.midSessionBundleEdits > 0 ? c.yellow(`, ${r.contextTokens.midSessionBundleEdits} edited`) : ''}`,
@@ -2401,6 +2604,7 @@ function renderOverviewLines(state: TuiState, width: number, c: Colors): Rendere
     push(`            ${c.yellow('⚠ Warning')} ${c.yellow(first ?? '')}`)
     for (const line of rest) push(`                      ${c.yellow(line)}`)
   }
+  for (const line of cursorUsageOverviewLines(r, c)) push(line)
 
   const sortMark = (active: boolean, label: string) =>
     active ? c.brand(`${label} ▼`) : c.dim(label)
