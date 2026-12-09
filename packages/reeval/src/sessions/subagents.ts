@@ -7,7 +7,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { sanitizeSessionTitle } from './paths.ts'
 import { parseTranscriptJsonl } from './transcript.ts'
-import type { NormalizedEvent, SessionAgentRecord, SessionTurnRecord } from './types.ts'
+import type { ModelUsage, NormalizedEvent, SessionAgentRecord, SessionTurnRecord } from './types.ts'
 
 const MAX_AGENT_TYPE_CHARS = 64
 
@@ -18,6 +18,8 @@ export type ParsedSubagent = {
   events: NormalizedEvent[]
   /** The main-agent turn that spawned it, directly or through other subagents. */
   turn?: number
+  /** Its tokens by model and speed, to price the session when it recorded no cost. */
+  usage: ModelUsage[]
 }
 
 /**
@@ -145,8 +147,6 @@ export function parseClaudeSubagents(
       events.push({ ...rest, ...(turn !== undefined ? { turn } : {}), agentId })
     }
     const spawnDepth = typeof meta.spawnDepth === 'number' ? meta.spawnDepth : null
-    const wallMs =
-      parsed.firstTs && parsed.lastTs ? Date.parse(parsed.lastTs) - Date.parse(parsed.firstTs) : NaN
     const description = asString(meta.description)
     return {
       agent: {
@@ -161,8 +161,7 @@ export function parseClaudeSubagents(
         finished: meta.finished === true,
         startedAt: parsed.firstTs,
         endedAt: parsed.lastTs,
-        durationMs:
-          parsed.activeDurationMs ?? (Number.isFinite(wallMs) && wallMs >= 0 ? wallMs : null),
+        durationMs: parsed.activeDurationMs,
         inputTokens: parsed.inputTokens,
         outputTokens: parsed.outputTokens,
         cacheReadTokens: parsed.cacheReadTokens,
@@ -172,6 +171,7 @@ export function parseClaudeSubagents(
       },
       events,
       ...(turn !== undefined ? { turn } : {}),
+      usage: parsed.usage,
     }
   })
 }

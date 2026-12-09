@@ -11,21 +11,32 @@ import {
   summarizeShellProgram,
   summarizeToolDetail,
 } from './paths.ts'
-import type { NormalizedEvent, SessionTurnRecord } from './types.ts'
+import { addModelUsage } from './pricing.ts'
+import type { ModelUsage, NormalizedEvent, SessionTurnRecord } from './types.ts'
 
 export type ParsedTranscript = {
   model: string | null
   /** Short single-line, secret-scrubbed title derived from the first user prompt. */
   title: string | null
   turns: number
-  /** Sum of per-turn active durations (prompt -> last response/tool result), excluding human idle gaps. */
+  /**
+   * Sum of per-turn active durations: the gaps between a turn's rows. It leaves out the gaps
+   * between turns and the gaps the agent spent waiting: while `AskUserQuestion` or `ExitPlanMode`
+   * waited for an answer, while a call the user rejected sat on its permission prompt, a Bash
+   * call's gap past its stated run time (when it timed out or moved to the background) or else
+   * past its timeout, an Agent/Task call's gap past its subagent's own active time, and any other
+   * gap over 10 minutes. Each tool call's `durationMs` is measured the same way.
+   */
   activeDurationMs: number | null
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
   turn1InputTokens: number | null
+  /** The cost the transcript recorded; null when it recorded none. */
   costUsd: number | null
+  /** The tokens by model and speed, to price the session when it recorded no cost. */
+  usage: ModelUsage[]
   toolCalls: number
   toolErrors: number
   events: NormalizedEvent[]
@@ -46,6 +57,11 @@ export type ParseTranscriptOptions = {
    * differ from the caller's root (a subagent working in another worktree).
    */
   rootForCwd?: (cwd: string) => string
+  /**
+   * Each subagent's own active time, by the tool_use id of the Agent/Task call that spawned it.
+   * The spawning call counts up to it, so a subagent waiting on the user isn't the parent's work.
+   */
+  subagentActiveMs?: ReadonlyMap<string, number>
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
@@ -62,6 +78,9 @@ type UsageBucket = {
   output: number
   cacheRead: number
   cacheWrite: number
+  cacheWrite1h: number
+  model: string | null
+  fast: boolean
 }
 
 const parseBlockInput = (raw: unknown): Record<string, unknown> => {
@@ -90,6 +109,74 @@ const EDIT_TOOLS = new Set([
 const SHELL_TOOLS = new Set(['bash', 'shell', 'run_terminal_cmd', 'terminal', 'exec'])
 const SKILL_TOOLS = new Set(['skill', 'load_skill'])
 const SPAWN_TOOLS = new Set(['agent', 'task'])
+/** Tools whose call lasts until the user answers, so their time is the user's, not the agent's. */
+const USER_INPUT_TOOLS = new Set(['askuserquestion', 'exitplanmode'])
+
+/**
+ * A gap this long between two rows of one turn is a wait on the user (a permission prompt, a
+ * machine asleep) rather than work: a model call ends well inside it. A Bash call or a subagent
+ * that shows it ran longer still counts (see `callGapActiveMs`).
+ */
+export const TURN_IDLE_GAP_MS = 10 * 60_000
+
+/** Claude Code's Bash timeout when the call names none, and the most a call can ask for. */
+const BASH_DEFAULT_TIMEOUT_MS = 120_000
+const BASH_MAX_TIMEOUT_MS = 600_000
+
+/** Hooks and process start-up between a call's row and its command starting. */
+const CALL_START_SLACK_MS = 10_000
+
+/** The result Claude Code writes for a call the user rejected at its permission prompt. */
+const REJECTED_RESULT = /^The user doesn['’]t want to proceed with this tool use/
+
+/**
+ * The lines Claude Code adds to a Bash result when the command ran into its timeout: killed, or
+ * moved to the background. Each states how long the command ran.
+ */
+const BASH_RAN_FOR = [
+  /^Command timed out after (?:(\d+)m )?(\d+(?:\.\d+)?)s\b/gm,
+  /^Command did not complete within its ()(\d+)s timeout and was moved to the background/gm,
+  /^Command was moved to the background \(ID: [^)]*\) after running for ()(\d+)s\b/gm,
+]
+
+/** How long a Bash command ran when its result says, from the last such line. */
+function bashRanForMs(text: string): number | null {
+  let last: { index: number; ms: number } | null = null
+  for (const pattern of BASH_RAN_FOR) {
+    for (const match of text.matchAll(pattern)) {
+      const ms = (Number(match[1] || 0) * 60 + Number(match[2])) * 1000
+      if (Number.isFinite(ms) && (!last || match.index > last.index))
+        last = { index: match.index, ms }
+    }
+  }
+  return last?.ms ?? null
+}
+
+/** A tool call still waiting on its result. */
+type OpenCall = {
+  kind: 'user' | 'spawn' | 'other'
+  /** `activeClockMs` when the call was made. */
+  startActiveMs: number
+  /** How long it ran, when known before its result: a subagent's own active time. */
+  ranMs: number | null
+  /** The longest it could run, when bounded: a Bash call's timeout. */
+  timeoutMs: number | null
+}
+
+/** What a call's result says about the time before it. */
+type CallOutcome = { rejected: boolean; ranMs: number | null }
+
+function bashTimeoutMs(input: Record<string, unknown>): number {
+  if (input.run_in_background === true) return 0
+  const asked = asNumber(input.timeout)
+  return Math.min(
+    asked !== undefined && asked > 0 ? asked : BASH_DEFAULT_TIMEOUT_MS,
+    BASH_MAX_TIMEOUT_MS,
+  )
+}
+
+/** The marker row Claude Code writes when the user stops a turn; it ends that turn, not starts one. */
+const INTERRUPT_MARKER = '[Request interrupted by user'
 
 function extractPathFromInput(input: Record<string, unknown>): string | undefined {
   return (
@@ -143,6 +230,7 @@ export function parseTranscriptJsonl(
     cacheWriteTokens: 0,
     turn1InputTokens: null,
     costUsd: null,
+    usage: [],
     toolCalls: 0,
     toolErrors: 0,
     events: [],
@@ -177,34 +265,77 @@ export function parseTranscriptJsonl(
   let toolErrors = 0
   let activeDurationTotal = 0
   let hasActiveDuration = false
-  let currentTurnStartMs: number | null = null
+  // The current turn's latest row time and the active time summed so far.
   let currentTurnLastMs: number | null = null
+  let currentTurnActiveMs = 0
+  // Active time summed over the whole transcript; a tool call's duration is how far it moved.
+  let activeClockMs = 0
+  // The current turn's tool calls still waiting on a result, by tool_use id.
+  const openTools = new Map<string, OpenCall>()
   let cwd: string | null = null
   let firstTs: string | null = null
   let lastTs: string | null = null
   const spawns: Array<{ toolUseId: string; turn: number }> = []
 
   const flushTurnDuration = () => {
-    if (
-      currentTurnStartMs !== null &&
-      currentTurnLastMs !== null &&
-      currentTurnLastMs >= currentTurnStartMs
-    ) {
-      const ms = currentTurnLastMs - currentTurnStartMs
-      activeDurationTotal += ms
+    if (currentTurnLastMs !== null) {
+      activeDurationTotal += currentTurnActiveMs
       hasActiveDuration = true
       const turn = Math.max(turns, 1)
-      turnActiveMs.set(turn, (turnActiveMs.get(turn) ?? 0) + ms)
+      turnActiveMs.set(turn, (turnActiveMs.get(turn) ?? 0) + currentTurnActiveMs)
     }
-    currentTurnStartMs = null
     currentTurnLastMs = null
+    currentTurnActiveMs = 0
+    openTools.clear()
+  }
+
+  // The part of a gap one open call accounts for. The transcript has no row for a permission
+  // prompt being answered, so a gap a call could have run through counts whole, even when part of
+  // it was a short prompt. A gap a Bash call couldn't have run through (past its timeout) shows it
+  // waited, but not for how long, so none of it counts: that understates the run, never the wait.
+  const callGapActiveMs = (call: OpenCall, gap: number, outcome: CallOutcome | undefined) => {
+    if (outcome?.rejected) return 0
+    const counted = activeClockMs - call.startActiveMs
+    const ran = outcome?.ranMs ?? call.ranMs
+    if (ran !== null) return Math.min(gap, Math.max(0, ran - counted))
+    if (call.timeoutMs !== null) {
+      return counted + gap <= call.timeoutMs + CALL_START_SLACK_MS ? gap : 0
+    }
+    if (call.kind === 'spawn') return gap
+    return gap <= TURN_IDLE_GAP_MS ? gap : 0
+  }
+
+  // Adds the active part of the gap since the turn's previous row: none while a question waits on
+  // the user, the most any open call accounts for, or the whole gap up to 10 minutes when no call
+  // is open. `closing` is what the results on this row say about their calls.
+  const noteTurnActivity = (ms: number, closing?: ReadonlyMap<string, CallOutcome>) => {
+    if (!Number.isFinite(ms)) return
+    if (currentTurnLastMs === null) {
+      currentTurnLastMs = ms
+      return
+    }
+    const gap = ms - currentTurnLastMs
+    if (gap > 0) {
+      const calls = [...openTools]
+      let active = 0
+      if (!calls.length) active = gap <= TURN_IDLE_GAP_MS ? gap : 0
+      else if (!calls.some(([, call]) => call.kind === 'user')) {
+        for (const [id, call] of calls) {
+          active = Math.max(active, callGapActiveMs(call, gap, closing?.get(id)))
+        }
+      }
+      currentTurnActiveMs += active
+      activeClockMs += active
+      currentTurnLastMs = ms
+    }
   }
 
   type PendingTool = {
     id: string
     tool: string
     ts: string
-    startMs: number | null
+    /** `activeClockMs` when the call was made, or null when its row had no timestamp. */
+    startActiveMs: number | null
     durationMs: number | null
     turn: number
     input: Record<string, unknown>
@@ -271,11 +402,15 @@ export function parseTranscriptJsonl(
 
     // Count real user turns (exclude tool_result-only user messages and synthetic meta rows).
     if (role === 'user') {
-      if (row.isMeta === true) continue
+      // A compaction summary replays the conversation so far under an earlier row's timestamp;
+      // it is neither a prompt nor activity.
+      if (row.isMeta === true || row.isCompactSummary === true) continue
       const content = message?.content ?? row.content
       let hasToolResult = false
       let hasNonToolContent = false
       let firstPromptText: string | null = null
+      const closing = new Map<string, CallOutcome>()
+      const finished: PendingTool[] = []
       if (Array.isArray(content)) {
         for (const block of content) {
           if (!isObj(block)) continue
@@ -285,20 +420,27 @@ export function parseTranscriptJsonl(
             const target = useId ? toolById.get(useId) : undefined
             const isError = block.is_error === true
             if (isError) toolErrors++
+            const text = resultText(block)
+            if (useId) {
+              closing.set(useId, {
+                rejected: isError && REJECTED_RESULT.test(text.trimStart()),
+                ranMs: target?.tool.toLowerCase() === 'bash' ? bashRanForMs(text) : null,
+              })
+            }
             if (target) {
               target.ok = !isError
               const code = extractExitCodeFromResult(block)
               if (code !== null) target.exitCode = code
               if (isError || (code !== null && code !== 0)) {
-                target.errorSig = scrubErrorSignature(resultText(block))
+                target.errorSig = scrubErrorSignature(text)
               }
               if (
                 target.durationMs === null &&
-                target.startMs !== null &&
-                Number.isFinite(rowMs) &&
-                rowMs >= target.startMs
+                target.startActiveMs !== null &&
+                !USER_INPUT_TOOLS.has(target.tool.toLowerCase()) &&
+                Number.isFinite(rowMs)
               ) {
-                target.durationMs = rowMs - target.startMs
+                finished.push(target)
               }
             }
           } else {
@@ -316,7 +458,8 @@ export function parseTranscriptJsonl(
         hasNonToolContent = true
         firstPromptText = content
       }
-      if (hasNonToolContent && !hasToolResult) {
+      const interrupted = firstPromptText?.trimStart().startsWith(INTERRUPT_MARKER) === true
+      if (hasNonToolContent && !hasToolResult && !interrupted) {
         flushTurnDuration()
         turns++
         timelineItems.push({ kind: 'turn_start', ts, turn: turns })
@@ -324,26 +467,25 @@ export function parseTranscriptJsonl(
         if (title === null && firstPromptText !== null) {
           title = sanitizeSessionTitle(firstPromptText)
         }
-        if (Number.isFinite(rowMs)) {
-          currentTurnStartMs = rowMs
-          currentTurnLastMs = rowMs
-        }
-      } else if (hasToolResult && Number.isFinite(rowMs)) {
-        if (currentTurnStartMs === null) currentTurnStartMs = rowMs
-        currentTurnLastMs = Math.max(currentTurnLastMs ?? rowMs, rowMs)
+        noteTurnActivity(rowMs)
+      } else if (hasToolResult || interrupted) {
+        // Counted while the calls are still open, so the gap is measured against what they ran.
+        noteTurnActivity(rowMs, closing)
+        for (const id of closing.keys()) openTools.delete(id)
+      }
+      // A call's duration is the active time between its call and its result, so an idle gap
+      // the turn leaves out (a permission prompt nobody answered) isn't tool time either.
+      for (const target of finished) {
+        target.durationMs = activeClockMs - (target.startActiveMs ?? activeClockMs)
       }
       continue
     }
 
     if (role === 'assistant') {
-      if (Number.isFinite(rowMs)) {
-        if (currentTurnStartMs === null) currentTurnStartMs = rowMs
-        currentTurnLastMs = Math.max(currentTurnLastMs ?? rowMs, rowMs)
-      }
+      noteTurnActivity(rowMs)
       const rowModel = asString(message?.model) ?? asString(row.model)
-      if (rowModel && !rowModel.startsWith('<synthetic')) {
-        model = rowModel
-      }
+      const realModel = rowModel && !rowModel.startsWith('<synthetic') ? rowModel : undefined
+      if (realModel) model = realModel
 
       const usage = isObj(message?.usage) ? message.usage : isObj(row.usage) ? row.usage : undefined
       if (usage) {
@@ -358,6 +500,9 @@ export function parseTranscriptJsonl(
           asNumber(usage.cache_read_input_tokens) ?? asNumber(usage.cache_read_tokens) ?? 0
         const cacheWrite =
           asNumber(usage.cache_creation_input_tokens) ?? asNumber(usage.cache_write_tokens) ?? 0
+        const cacheCreation = isObj(usage.cache_creation) ? usage.cache_creation : undefined
+        const cacheWrite1h = asNumber(cacheCreation?.ephemeral_1h_input_tokens) ?? 0
+        const fast = usage.speed === 'fast'
         const prev = usageByRequest.get(key)
         const next: UsageBucket = prev
           ? {
@@ -365,8 +510,11 @@ export function parseTranscriptJsonl(
               output: Math.max(prev.output, output),
               cacheRead: Math.max(prev.cacheRead, cacheRead),
               cacheWrite: Math.max(prev.cacheWrite, cacheWrite),
+              cacheWrite1h: Math.max(prev.cacheWrite1h, cacheWrite1h),
+              model: prev.model ?? realModel ?? null,
+              fast: prev.fast || fast,
             }
-          : { input, output, cacheRead, cacheWrite }
+          : { input, output, cacheRead, cacheWrite, cacheWrite1h, model: realModel ?? null, fast }
         usageByRequest.set(key, next)
         if (!turnByRequest.has(key)) turnByRequest.set(key, Math.max(turns, 1))
         if (firstCallTotalInput === null && input + cacheRead + cacheWrite > 0) {
@@ -383,22 +531,35 @@ export function parseTranscriptJsonl(
           const id = asString(block.id) ?? `tool_${timelineItems.length}`
           // Deduplicate tool_use blocks emitted across streamed assistant chunks for the same id.
           if (toolById.has(id)) continue
+          const lowerName = name.toLowerCase()
+          const input = parseBlockInput(block.input)
+          const kind = USER_INPUT_TOOLS.has(lowerName)
+            ? 'user'
+            : SPAWN_TOOLS.has(lowerName)
+              ? 'spawn'
+              : 'other'
+          openTools.set(id, {
+            kind,
+            startActiveMs: activeClockMs,
+            ranMs: kind === 'spawn' ? (options.subagentActiveMs?.get(id) ?? null) : null,
+            timeoutMs: lowerName === 'bash' ? bashTimeoutMs(input) : null,
+          })
           toolCalls++
           const entry: PendingTool = {
             id,
             tool: name,
             ts,
-            startMs: Number.isFinite(rowMs) ? rowMs : null,
+            startActiveMs: Number.isFinite(rowMs) ? activeClockMs : null,
             durationMs: null,
             turn: Math.max(turns, 1),
-            input: parseBlockInput(block.input),
+            input,
             ok: true,
             exitCode: null,
             errorSig: null,
           }
           timelineItems.push({ kind: 'tool', tool: entry })
           toolById.set(id, entry)
-          if (SPAWN_TOOLS.has(name.toLowerCase())) spawns.push({ toolUseId: id, turn: entry.turn })
+          if (SPAWN_TOOLS.has(lowerName)) spawns.push({ toolUseId: id, turn: entry.turn })
         }
       }
     }
@@ -408,11 +569,22 @@ export function parseTranscriptJsonl(
   let outputTokens = 0
   let cacheReadTokens = 0
   let cacheWriteTokens = 0
+  const usage: ModelUsage[] = []
   for (const u of usageByRequest.values()) {
     inputTokens += u.input
     outputTokens += u.output
     cacheReadTokens += u.cacheRead
     cacheWriteTokens += u.cacheWrite
+    // A call that named no model ran on the session's.
+    addModelUsage(usage, {
+      model: u.model ?? model,
+      fast: u.fast,
+      input: u.input,
+      output: u.output,
+      cacheRead: u.cacheRead,
+      cacheWrite: u.cacheWrite,
+      cacheWrite1h: u.cacheWrite1h,
+    })
   }
 
   const root = cwd !== null && options.rootForCwd ? options.rootForCwd(cwd) : repoRoot
@@ -478,6 +650,7 @@ export function parseTranscriptJsonl(
     cacheWriteTokens,
     turn1InputTokens: firstCallTotalInput,
     costUsd: finalCost,
+    usage,
     toolCalls,
     toolErrors,
     events,

@@ -2942,10 +2942,34 @@ export const inventory: InventoryFeature[] = [
     unit: ['reeval/test/sessions-insights.test.ts'],
   },
   {
+    id: 'sessions.oneShot',
+    area: 'CLI and runner',
+    name: '`reeval sessions` one-shot rate of edit turns, overall, by model and by task type classified from metadata only',
+    unit: ['reeval/test/sessions-one-shot.test.ts'],
+  },
+  {
     id: 'sessions.dashboard',
     area: 'CLI and runner',
     name: '`reeval sessions` TUI dashboard: summary boxes that open into full lists, and a per-project switcher',
     unit: ['reeval/test/sessions-dashboard.test.ts'],
+  },
+  {
+    id: 'sessions.period',
+    area: 'CLI and runner',
+    name: "`reeval sessions` periods: `--period` and the dashboard's `t`/`T` keys, and `--compare` or `c` to put a period beside the one before it",
+    unit: ['reeval/test/sessions-period.test.ts'],
+  },
+  {
+    id: 'sessions.cursor-usage',
+    area: 'CLI and runner',
+    name: "`reeval sessions cursor-usage`: Cursor's billed usage export, downloaded or imported, beside recorded Cursor usage",
+    unit: ['reeval/test/sessions-cursor-usage.test.ts'],
+  },
+  {
+    id: 'sessions.pricing',
+    area: 'CLI and runner',
+    name: '`reeval sessions` costs priced from tokens when the harness recorded none, each marked recorded or estimated',
+    unit: ['reeval/test/sessions-pricing.test.ts'],
   },
   {
     id: 'sdk.python',

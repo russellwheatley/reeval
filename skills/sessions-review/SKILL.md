@@ -31,11 +31,17 @@ The JSON is large. Read the parts you need, with `jq`:
 |---|---|
 | `.insights.friction[]` | A failure seen in 2+ sessions or 3+ times: `fingerprint` (the command with arguments as `<arg>`, or the tool name), `errorSig`, `failures`, `sessions`, `days`, `sampleCommand`, `sessionIds`, `hint` |
 | `.insights.thrash[]` | Loops: `retry_loop` (the exact same command rerun after failing), `edit_fail_cycle` (a file edited between failures), `reread` (the same part of an unchanged file read 3+ times); `target`, `sessions`, `occurrences`, `maxRepeats`, `sessionIds`, `hint` |
+| `.insights.oneShot` | Share of checked edit turns where no file needed touching again after a check: `ratePct` (over `editTurns - uncheckedTurns`), `editTurns`, `uncheckedTurns` (no check after the edits, left out of the rate), `oneShotTurns`, `byModel` (`mixedModelTurns` left out), `byTaskType`, `sessions`, `retriedTurns` |
 | `.insights.longTurns[]` | Turns past `.insights.thresholds.longTurnMs`: `activeMs`, `toolMs` vs `modelMs`, `slowest` call, `tokens` |
 | `.insights.tokens` | `cacheHitPct`, `medianTurn1InputTokens`, `sessionsWithCompaction`, `byModel`, `topSessions`, `topTurns` |
 | `.contextTokens` | `medianEagerClaude` / `medianEagerCursor`: the repo's own always-loaded context; lazy tokens available and read |
 | `.deadAssets[]`, `.topReadDocs[]` | Context files no session read in the window, and the most read |
-| `.sessions[]` | Per session: `title`, `turns`, `durationMs`, `costUsd`, `toolErrors` |
+| `.sessions[]` | Per session: `title`, `turns`, `durationMs`, `costUsd`, `costSource` (`recorded` by the harness, or `estimated` from tokens at today's list prices each time sessions are read), `toolErrors` |
+
+Every time (`durationMs`, `activeMs`, `toolMs`, `modelMs`, a call's `durationMs`) is active
+time: it leaves out waits on the user (questions, plan approval, a rejected permission prompt)
+and gaps over 10 minutes with nothing running. A long build or a running subagent still counts.
+A `durationMs` of `null` is unknown, not zero.
 
 `errorSig` keeps only error vocabulary; every literal value is a placeholder (`<path>`,
 `<str>`, `<n>`, `<url>`, `<value>`). Read it as the error's shape; the original values are gone

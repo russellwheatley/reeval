@@ -1,17 +1,28 @@
 // Dashboard tab of the `reeval sessions` TUI: a grid of summary boxes (session log, friction,
-// thrash, long turns, token usage, context), each opening into a full list. Pure: builds rows from
-// a snapshot and renders lines, with no React or Ink imports.
+// thrash, one-shot rate, long turns, token usage, context), each opening into a full list. Pure:
+// builds rows from a snapshot and renders lines, with no React or Ink imports.
 import stringWidth from 'string-width'
 import { formatDuration, plural } from '../text.ts'
 import { type Colors, stripAnsi } from '../ui/colors.ts'
+import type { OneShotRate } from './one-shot.ts'
+import { type CostTotalSource, costSourceNote, totalCostSource } from './pricing.ts'
 import type { SessionsReport } from './report.ts'
+import type { SessionCostSource } from './types.ts'
 
-export type DashboardBoxId = 'sessions' | 'friction' | 'thrash' | 'longTurns' | 'tokens' | 'context'
+export type DashboardBoxId =
+  | 'sessions'
+  | 'friction'
+  | 'thrash'
+  | 'oneShot'
+  | 'longTurns'
+  | 'tokens'
+  | 'context'
 
 export const DASHBOARD_BOXES: readonly DashboardBoxId[] = [
   'sessions',
   'friction',
   'thrash',
+  'oneShot',
   'longTurns',
   'tokens',
   'context',
@@ -88,7 +99,13 @@ const compactNum = (n: number): string =>
         ? `${(n / 1e3).toFixed(1)}K`
         : formatNum(n)
 
-const money = (n: number | null): string => (n === null ? '—' : `$${n.toFixed(n >= 10 ? 2 : 3)}`)
+/** `$1.234`, with a `~` in front of an estimate; `—` with no cost. */
+const money = (n: number | null, source?: CostTotalSource | null): string =>
+  n === null ? '—' : `${source === 'estimated' ? '~' : ''}$${n.toFixed(n >= 10 ? 2 : 3)}`
+
+/** A box summary's total, saying when part of it is estimated. */
+const moneyTotal = (n: number, source: CostTotalSource | null): string =>
+  source === 'mixed' ? `${money(n)} (${costSourceNote(source)})` : money(n, source)
 
 const shortDuration = (ms: number): string =>
   ms >= 60_000 ? formatDuration(ms) : `${(ms / 1000).toFixed(1)}s`
@@ -104,16 +121,23 @@ const THRASH_LABELS = {
 function sessionsBox(r: SessionsReport): DashboardBox {
   const byDay = new Map<
     string,
-    { sessions: number; turns: number; cost: number; priced: boolean }
+    {
+      sessions: number
+      turns: number
+      cost: number
+      priced: boolean
+      sources: Array<SessionCostSource | null>
+    }
   >()
   for (const s of r.sessions) {
     const day = s.startedAt.slice(0, 10)
-    const d = byDay.get(day) ?? { sessions: 0, turns: 0, cost: 0, priced: false }
+    const d = byDay.get(day) ?? { sessions: 0, turns: 0, cost: 0, priced: false, sources: [] }
     d.sessions++
     d.turns += s.turns
     if (s.costUsd !== null) {
       d.cost += s.costUsd
       d.priced = true
+      d.sources.push(s.costSource)
     }
     byDay.set(day, d)
   }
@@ -121,7 +145,12 @@ function sessionsBox(r: SessionsReport): DashboardBox {
   const most = Math.max(1, ...days.map(([, d]) => d.sessions))
   const dayRows: DashboardRow[] = days.map(([day, d]) => ({
     key: `day:${day}`,
-    cells: [day, formatNum(d.sessions), formatNum(d.turns), d.priced ? money(d.cost) : '—'],
+    cells: [
+      day,
+      formatNum(d.sessions),
+      formatNum(d.turns),
+      d.priced ? money(d.cost, totalCostSource(d.sources)) : '—',
+    ],
     detail: r.sessions
       .filter((s) => s.startedAt.startsWith(day))
       .map((s) => `${shortId(s.sessionId)}  ${s.title}`),
@@ -133,8 +162,8 @@ function sessionsBox(r: SessionsReport): DashboardBox {
     title: 'Session log',
     summary: [
       plural(r.totalSessions, 'session'),
-      r.medianDurationMs !== null ? `median ${formatDuration(r.medianDurationMs)}` : null,
-      r.totalCostUsd !== null ? money(r.totalCostUsd) : null,
+      r.medianDurationMs !== null ? `median ${formatDuration(r.medianDurationMs)} active` : null,
+      r.totalCostUsd !== null ? moneyTotal(r.totalCostUsd, r.totalCostSource) : null,
     ]
       .filter(Boolean)
       .join('  ·  '),
@@ -149,7 +178,7 @@ function sessionsBox(r: SessionsReport): DashboardBox {
         cells: [
           s.startedAt.slice(0, 16).replace('T', ' '),
           formatNum(s.turns),
-          money(s.costUsd),
+          money(s.costUsd, s.costSource),
           s.title,
         ],
         detail: [
@@ -213,6 +242,71 @@ function thrashBox(r: SessionsReport): DashboardBox {
   }
 }
 
+function oneShotBox(r: SessionsReport): DashboardBox {
+  const o = r.insights.oneShot
+  const pct = (n: number | null) => (n === null ? '—' : `${n}%`)
+  const checked = (r: OneShotRate) => r.editTurns - r.uncheckedTurns
+  const detail = (r: OneShotRate) =>
+    `${formatNum(r.oneShotTurns)} of ${plural(checked(r), 'checked edit turn')} one-shot` +
+    (r.uncheckedTurns ? `, ${formatNum(r.uncheckedTurns)} unchecked left out` : '')
+  const rateRows: DashboardRow[] = [
+    ...o.byModel.map((m) => ({
+      key: `model:${m.model}`,
+      cells: [pct(m.ratePct), formatNum(checked(m)), 'model', m.model],
+      detail: [detail(m)],
+      sessionId: null,
+      share: (m.ratePct ?? 0) / 100,
+    })),
+    ...o.byTaskType
+      .filter((t) => t.editTurns > 0)
+      .map((t) => ({
+        key: `task:${t.taskType}`,
+        cells: [pct(t.ratePct), formatNum(checked(t)), 'task', t.taskType],
+        detail: [`${detail(t)}, ${plural(t.turns, 'turn')} of this type in all`],
+        sessionId: null,
+        share: (t.ratePct ?? 0) / 100,
+      })),
+  ]
+  return {
+    id: 'oneShot',
+    title: 'One-shot rate',
+    summary: o.editTurns
+      ? [
+          `${pct(o.ratePct)} of ${plural(checked(o), 'checked edit turn')}`,
+          o.uncheckedTurns ? `${formatNum(o.uncheckedTurns)} unchecked left out` : null,
+          o.mixedModelTurns ? `${formatNum(o.mixedModelTurns)} mixed-model left out` : null,
+        ]
+          .filter(Boolean)
+          .join('  ·  ')
+      : 'checked edit turns where no file needed touching again after a check',
+    headers: ['Rate', 'Turns', 'By', 'Name'],
+    numeric: [true, true, false, false],
+    rows: rateRows,
+    list: {
+      headers: ['Rate', 'Turns', 'By', 'Name'],
+      numeric: [true, true, false, false],
+      rows: [
+        ...rateRows,
+        ...o.retriedTurns.map((t) => ({
+          key: `retried:${t.sessionId}#${t.turn}`,
+          cells: [
+            `${t.retries}×`,
+            '—',
+            'retried',
+            `${shortId(t.sessionId)}#${t.turn} ${t.taskType}: ${t.files.join(', ')}`,
+          ],
+          detail: [
+            `Touched again after a check: ${t.files.join(', ')}`,
+            ...(t.title ? [`Session: ${t.title}`] : []),
+          ],
+          sessionId: t.sessionId,
+        })),
+      ],
+    },
+    empty: 'No edit turns recorded.',
+  }
+}
+
 function longTurnsBox(r: SessionsReport): DashboardBox {
   const { longTurns, thresholds } = r.insights
   const basis =
@@ -244,6 +338,14 @@ function longTurnsBox(r: SessionsReport): DashboardBox {
   }
 }
 
+/** Billed minus recorded Cursor tokens, when a cursor.com usage export is stored. */
+function cursorGap(r: SessionsReport): string | null {
+  const cmp = r.cursorUsage?.comparison
+  if (!cmp) return r.cursorUsage?.sync?.error ? 'cursor.com download failed' : null
+  const n = cmp.gap.totalTokens
+  return `cursor.com billed ${n >= 0 ? '+' : '-'}${compactNum(Math.abs(n))} tok vs recorded`
+}
+
 function tokensBox(r: SessionsReport): DashboardBox {
   const t = r.insights.tokens
   // Bars follow the list's order: cost when any session is priced, tokens otherwise.
@@ -256,10 +358,11 @@ function tokensBox(r: SessionsReport): DashboardBox {
     summary: [
       `${compactNum(t.totalTokens)} tok`,
       `cache hit ${t.cacheHitPct}%`,
-      t.costUsd !== null ? money(t.costUsd) : null,
+      t.costUsd !== null ? moneyTotal(t.costUsd, t.costSource) : null,
       t.medianTurn1InputTokens !== null
         ? `first call ~${compactNum(t.medianTurn1InputTokens)}`
         : null,
+      cursorGap(r),
     ]
       .filter(Boolean)
       .join('  ·  '),
@@ -268,7 +371,7 @@ function tokensBox(r: SessionsReport): DashboardBox {
     rows: t.topSessions.map((s) => ({
       key: s.sessionId,
       cells: [
-        money(s.costUsd),
+        money(s.costUsd, s.costSource),
         compactNum(s.tokens),
         formatNum(s.turns),
         s.title ?? shortId(s.sessionId),
@@ -329,6 +432,7 @@ export function buildDashboardBoxes(r: SessionsReport): DashboardBox[] {
     sessionsBox(r),
     frictionBox(r),
     thrashBox(r),
+    oneShotBox(r),
     longTurnsBox(r),
     tokensBox(r),
     contextBox(r),
