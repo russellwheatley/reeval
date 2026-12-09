@@ -2,7 +2,13 @@
 // sessions), thrash (retry loops, edit/fail cycles, unchanged re-reads), long turns, and token
 // usage. Pure functions over stored metadata, so heuristics can change without re-recording.
 import { parseCommandLine } from '../shell-commands.ts'
-import type { NormalizedEvent, SessionRecord, SessionTurnRecord } from './types.ts'
+import { computeOneShot, type OneShotInsights } from './one-shot.ts'
+import type {
+  NormalizedEvent,
+  SessionAgentRecord,
+  SessionRecord,
+  SessionTurnRecord,
+} from './types.ts'
 
 /** A long turn needs at least this many recorded turns to use the repo's own baseline. */
 export const MIN_TURNS_FOR_RELATIVE = 20
@@ -64,8 +70,8 @@ export type LongTurnItem = {
   startedAt: string | null
   activeMs: number
   /**
-   * Wall time the main agent spent in tool calls, overlapping calls counted once. A subagent's
-   * time counts as its spawning call's.
+   * Time the main agent spent in tool calls, from each call's active `durationMs`, overlapping
+   * calls counted once. A subagent's time counts as its spawning call's.
    */
   toolMs: number
   /** `activeMs - toolMs`: time the model spent generating between tool calls. */
@@ -128,12 +134,16 @@ export type SessionsInsights = {
   thrash: ThrashItem[]
   longTurns: LongTurnItem[]
   tokens: TokenInsights
+  /** One-shot rate of edit turns, overall, by model and by task type (see `one-shot.ts`). */
+  oneShot: OneShotInsights
 }
 
 export type InsightsInput = {
   sessions: readonly SessionRecord[]
   eventsBySession: ReadonlyMap<string, readonly NormalizedEvent[]>
   turnsBySession: ReadonlyMap<string, readonly SessionTurnRecord[]>
+  /** Subagents per session, for the model of each subagent's edits. */
+  agentsBySession?: ReadonlyMap<string, readonly SessionAgentRecord[]>
 }
 
 const NO_SUBCOMMAND = new Set([
@@ -573,7 +583,9 @@ function computeLongTurns(input: InsightsInput): {
         toolCalls++
         if (isFailed(e)) toolErrors++
         const d = e.durationMs ?? 0
-        const start = Date.parse(e.ts)
+        // Claude Code times a call from its call row; Cursor's hooks fire as it finishes.
+        const ts = Date.parse(e.ts)
+        const start = s.harness === 'cursor' ? ts - d : ts
         if (d > 0 && Number.isFinite(start)) intervals.push([start, start + d])
         if (d > 0 && (!slowest || d > slowest.durationMs)) {
           slowest = { label: callLabel(e), durationMs: d }
@@ -710,5 +722,6 @@ export function computeSessionsInsights(input: InsightsInput): SessionsInsights 
     thrash: computeThrash(input),
     longTurns,
     tokens: computeTokens(input),
+    oneShot: computeOneShot(input),
   }
 }

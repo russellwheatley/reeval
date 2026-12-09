@@ -12,7 +12,7 @@ import {
   readLatestSnapshotHash,
   readSnapshotFiles,
 } from './db.ts'
-import { drainPendingSpools } from './hook.ts'
+import { drainPendingSpools, recomputeStaleSessionTimes } from './hook.ts'
 import {
   computeSessionsInsights,
   MIN_TURNS_FOR_RELATIVE,
@@ -25,6 +25,7 @@ import {
   summarizeShellProgram,
   synthesizeFallbackTitle,
 } from './paths.ts'
+import { periodLabel, type SessionPeriod } from './period.ts'
 import { snapshotContext } from './snapshot.ts'
 import { evaluateSpec, loadRepoSpecs, resolveSpec, type SpecEvaluationSummary } from './spec.ts'
 import type {
@@ -95,6 +96,7 @@ export type SlowToolCallStat = {
   tool: string
   /** Program name for `shell_exec`, normalized path for file tools, or tool name; never raw args. */
   label: string
+  /** The call's active time, not any time it waited on a permission prompt. */
   durationMs: number
   ok: boolean | null
 }
@@ -111,6 +113,7 @@ export type OutlierSessionStat = {
   harness: SessionHarness
   model: string | null
   turns: number
+  /** Active time: waits on the user and idle gaps left out (see `reeval sessions`); null when unknown. */
   durationMs: number | null
   lazyTokensRead: number
   toolErrors: number
@@ -141,6 +144,7 @@ export type SessionReportItem = {
   worktreePath?: string
   startedAt: string
   endedAt: string | null
+  /** Active time: waits on the user and idle gaps left out (see `reeval sessions`); null when unknown. */
   durationMs: number | null
   gitBranch: string | null
   gitSha: string | null
@@ -174,16 +178,23 @@ export type SessionReportItem = {
 export type SessionsReport = {
   repoRoot: string
   since: string | null
+  /** The period the report covers (`all` with no `--period`), or null for a `--since` window. */
+  period: SessionPeriod | null
   harnessFilter: SessionHarness | null
   totalSessions: number
   harnessSplit: Record<SessionHarness, { count: number; pct: number }>
   models: Array<{ model: string; sessions: number; pct: number }>
   medianTurns: number
+  /** The median of the sessions' active times, over those whose time is known. */
   medianDurationMs: number | null
   totalToolCalls: number
   totalToolErrors: number
   toolErrorRatePct: number
   totalCostUsd: number | null
+  /** Sum of the sessions' active times, over those whose time is known. */
+  totalActiveMs: number
+  /** Sessions whose active time is unknown, which `totalActiveMs` leaves out. */
+  activeTimeUnknown: number
   toolBreakdown: ToolBreakdownStat[]
   topShellPrograms: ShellProgramStat[]
   slowToolCalls: SlowToolCallStat[]
@@ -226,6 +237,13 @@ function pct(part: number, total: number): number {
   return Math.round((part / total) * 1000) / 10
 }
 
+/**
+ * An active time as shown: `12m 4s active`. Unknown when it wasn't measured, or when a session
+ * an older reeval recorded has no transcript left to measure it from.
+ */
+const activeTime = (ms: number | null) =>
+  ms !== null ? `${formatDuration(ms)} active` : 'active time unknown'
+
 /** One subagent on a line: type, label, duration, tools, tokens and okf reads, then its state. */
 function formatAgentLine(a: Omit<SessionAgentRecord, 'sessionId'>): string {
   const tokens =
@@ -237,7 +255,7 @@ function formatAgentLine(a: Omit<SessionAgentRecord, 'sessionId'>): string {
         ]
   const parts = [
     `${a.agentType ?? 'agent'}${a.description ? `: ${a.description}` : ''}`,
-    a.durationMs !== null ? formatDuration(a.durationMs) : 'active',
+    activeTime(a.durationMs),
     `${plural(a.toolCalls, 'tool')}${a.toolErrors > 0 ? ` (${a.toolErrors} err)` : ''}`,
     ...tokens,
     `lazy ~${formatNum(a.lazyTokensRead)}`,
@@ -499,7 +517,10 @@ export function buildSessionsReport(options: {
   dbPath?: string
   env?: NodeJS.ProcessEnv
   sinceIso?: string
+  /** Exclusive end of the window, for a previous period. */
+  untilIso?: string
   sinceLabel?: string
+  period?: SessionPeriod
   harness?: SessionHarness
   specRef?: string
   verbose?: boolean
@@ -510,32 +531,35 @@ export function buildSessionsReport(options: {
 
   // Flush any pending/active Cursor spools before querying SQLite.
   drainPendingSpools(repoRoot, dbPath)
+  recomputeStaleSessionTimes(repoRoot, dbPath, options.env)
 
   if (!existsSync(dbPath)) {
-    return emptyReport(
-      repoRoot,
-      options.sinceLabel ?? null,
-      options.harness ?? null,
-      spec?.name ?? null,
-    )
+    return {
+      ...emptyReport(
+        repoRoot,
+        options.sinceLabel ?? null,
+        options.harness ?? null,
+        spec?.name ?? null,
+      ),
+      period: options.period ?? null,
+    }
   }
 
   const db = openSessionsDb(dbPath)
   try {
     const sessions = listSessions(db, repoRoot, {
       ...(options.sinceIso ? { sinceIso: options.sinceIso } : {}),
+      ...(options.untilIso ? { untilIso: options.untilIso } : {}),
       ...(options.harness ? { harness: options.harness } : {}),
     })
     const eventsBySession = listEventsForSessions(
       db,
       sessions.map((s) => s.sessionId),
     )
-    const agentsBySession = options.verbose
-      ? listAgentsForSessions(
-          db,
-          sessions.map((s) => s.sessionId),
-        )
-      : new Map<string, SessionAgentRecord[]>()
+    const agentsBySession = listAgentsForSessions(
+      db,
+      sessions.map((s) => s.sessionId),
+    )
 
     // Latest context snapshot (from DB, falling back to live disk snapshot if DB has none).
     const latestHash = readLatestSnapshotHash(db, repoRoot)
@@ -900,10 +924,17 @@ export function buildSessionsReport(options: {
     const outliers = detectOutliers(sessions, medianTurns, medianDurationMs, median(lazyReads))
 
     const specSummary = spec ? evaluateSpec(sessions, eventsBySession, spec) : null
+    const turnsBySession = listTurnsForSessions(
+      db,
+      sessions.map((s) => s.sessionId),
+    )
+    const totalActiveMs = durations.reduce((acc, d) => acc + d, 0)
+    const activeTimeUnknown = totalSessions - durations.length
 
     return {
       repoRoot,
       since: options.sinceLabel ?? null,
+      period: options.period ?? null,
       harnessFilter: options.harness ?? null,
       totalSessions,
       harnessSplit: {
@@ -935,13 +966,13 @@ export function buildSessionsReport(options: {
       topFailingCommands,
       thrashFiles,
       outliers,
+      totalActiveMs,
+      activeTimeUnknown,
       insights: computeSessionsInsights({
         sessions,
         eventsBySession,
-        turnsBySession: listTurnsForSessions(
-          db,
-          sessions.map((s) => s.sessionId),
-        ),
+        turnsBySession,
+        agentsBySession,
       }),
       sessions: sessionItems,
       spec: specSummary,
@@ -966,7 +997,7 @@ function detectOutliers(
     const reasons: string[] = []
     if (s.turns >= turnCutoff) reasons.push(`high turns (${s.turns})`)
     if (s.durationMs !== null && s.durationMs >= durationCutoff) {
-      reasons.push(`long duration (${formatDuration(s.durationMs)})`)
+      reasons.push(`long active time (${formatDuration(s.durationMs)})`)
     }
     if (s.lazyTokensRead >= lazyCutoff) {
       reasons.push(`heavy lazy context (~${formatNum(s.lazyTokensRead)} tok)`)
@@ -1006,6 +1037,7 @@ function emptyReport(
   return {
     repoRoot,
     since,
+    period: null,
     harnessFilter,
     totalSessions: 0,
     harnessSplit: {
@@ -1019,6 +1051,8 @@ function emptyReport(
     totalToolErrors: 0,
     toolErrorRatePct: 0,
     totalCostUsd: null,
+    totalActiveMs: 0,
+    activeTimeUnknown: 0,
     warnings: [],
     toolBreakdown: [],
     topShellPrograms: [],
@@ -1121,6 +1155,53 @@ function tokenSummaryLine(i: SessionsInsights): string {
   return parts.join('  |  ')
 }
 
+const ONE_SHOT_HEADING =
+  'One-shot rate (checked edit turns where no file needed touching again after a check)'
+
+function oneShotSummaryLine(i: SessionsInsights): string {
+  const o = i.oneShot
+  const rate = o.ratePct === null ? '—' : `${o.ratePct}%`
+  const checked = o.editTurns - o.uncheckedTurns
+  const parts = [
+    `${rate} of ${plural(checked, 'checked edit turn')} (${formatNum(o.oneShotTurns)} one-shot)`,
+  ]
+  if (o.uncheckedTurns > 0) {
+    parts.push(`${plural(o.uncheckedTurns, 'unchecked edit turn')} left out of the rate`)
+  }
+  if (o.mixedModelTurns > 0) {
+    parts.push(`${plural(o.mixedModelTurns, 'mixed-model turn')} left out of the by-model rows`)
+  }
+  return parts.join('  |  ')
+}
+
+/** The by-model rows, then the by-task-type rows, with their sample counts. */
+function oneShotTableRows(i: SessionsInsights, code: (s: string) => string): string[][] {
+  const pct = (n: number | null) => (n === null ? '—' : `${n}%`)
+  return [
+    ...i.oneShot.byModel.map((m) => [
+      'model',
+      code(m.model),
+      pct(m.ratePct),
+      formatNum(m.oneShotTurns),
+      formatNum(m.editTurns - m.uncheckedTurns),
+      formatNum(m.uncheckedTurns),
+    ]),
+    ...i.oneShot.byTaskType
+      .filter((t) => t.editTurns > 0)
+      .map((t) => [
+        'task',
+        t.taskType,
+        pct(t.ratePct),
+        formatNum(t.oneShotTurns),
+        formatNum(t.editTurns - t.uncheckedTurns),
+        formatNum(t.uncheckedTurns),
+      ]),
+  ]
+}
+
+const ONE_SHOT_HEADERS = ['By', 'Name', 'Rate', 'One-shot', 'Checked', 'Unchecked']
+const ONE_SHOT_ALIGN: TableAlign[] = ['left', 'left', 'right', 'right', 'right', 'right']
+
 function insightsPlainLines(i: SessionsInsights): string[] {
   const lines: string[] = []
   if (i.friction.length > 0) {
@@ -1194,6 +1275,16 @@ function insightsPlainLines(i: SessionsInsights): string[] {
         ),
       )
     }
+  }
+  if (i.oneShot.editTurns > 0) {
+    lines.push('', ONE_SHOT_HEADING, `  ${oneShotSummaryLine(i)}`)
+    lines.push(
+      ...renderPlainTable(
+        ONE_SHOT_HEADERS,
+        oneShotTableRows(i, (x) => x),
+        ONE_SHOT_ALIGN,
+      ),
+    )
   }
   return lines
 }
@@ -1273,6 +1364,16 @@ function insightsMarkdownLines(i: SessionsInsights): string[] {
         ),
       )
     }
+  }
+  if (i.oneShot.editTurns > 0) {
+    lines.push('', `## ${ONE_SHOT_HEADING}`, '', oneShotSummaryLine(i), '')
+    lines.push(
+      ...renderMarkdownTable(
+        ONE_SHOT_HEADERS,
+        oneShotTableRows(i, (x) => `\`${x}\``),
+        ONE_SHOT_ALIGN,
+      ),
+    )
   }
   return lines
 }
@@ -1416,6 +1517,7 @@ export function formatSessionsReport(r: SessionsReport, options?: { verbose?: bo
   const verbose = Boolean(options?.verbose)
   const lines: string[] = []
   const scope = [
+    r.period && r.period !== 'all' ? periodLabel(r.period) : null,
     r.since ? `since ${r.since}` : null,
     r.harnessFilter ? `harness=${r.harnessFilter}` : null,
   ]
@@ -1616,7 +1718,7 @@ export function formatSessionsReport(r: SessionsReport, options?: { verbose?: bo
         s.model || 'unknown-model',
         s.gitBranch || '(no branch)',
         formatClockHHMM(s.startedAt),
-        s.durationMs !== null ? formatDuration(s.durationMs) : 'active',
+        activeTime(s.durationMs),
         `${s.turns}t`,
         `${plural(s.toolCalls, 'tool')}${s.toolErrors > 0 ? ` (${s.toolErrors} err)` : ''}`,
         `eager ~${formatNum(s.eagerTokens)}`,
@@ -1703,6 +1805,7 @@ export function formatSessionsMarkdown(r: SessionsReport, options?: { verbose?: 
   const verbose = Boolean(options?.verbose)
   const lines: string[] = []
   const scope = [
+    r.period && r.period !== 'all' ? periodLabel(r.period) : null,
     r.since ? `since ${r.since}` : null,
     r.harnessFilter ? `harness=${r.harnessFilter}` : null,
   ]
@@ -1894,7 +1997,7 @@ export function formatSessionsMarkdown(r: SessionsReport, options?: { verbose?: 
         s.model || 'unknown-model',
         s.gitBranch || '(no branch)',
         formatClockHHMM(s.startedAt),
-        s.durationMs !== null ? formatDuration(s.durationMs) : 'active',
+        activeTime(s.durationMs),
         `${s.turns}t`,
         `${plural(s.toolCalls, 'tool')}${s.toolErrors > 0 ? ` (${s.toolErrors} err)` : ''}`,
         `eager ~${formatNum(s.eagerTokens)}`,

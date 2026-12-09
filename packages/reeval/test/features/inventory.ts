@@ -2942,10 +2942,22 @@ export const inventory: InventoryFeature[] = [
     unit: ['reeval/test/sessions-insights.test.ts'],
   },
   {
+    id: 'sessions.oneShot',
+    area: 'CLI and runner',
+    name: '`reeval sessions` one-shot rate of edit turns, overall, by model and by task type classified from metadata only',
+    unit: ['reeval/test/sessions-one-shot.test.ts'],
+  },
+  {
     id: 'sessions.dashboard',
     area: 'CLI and runner',
     name: '`reeval sessions` TUI dashboard: summary boxes that open into full lists, and a per-project switcher',
     unit: ['reeval/test/sessions-dashboard.test.ts'],
+  },
+  {
+    id: 'sessions.period',
+    area: 'CLI and runner',
+    name: "`reeval sessions` periods: `--period` and the dashboard's `t`/`T` keys, and `--compare` or `c` to put a period beside the one before it",
+    unit: ['reeval/test/sessions-period.test.ts'],
   },
   {
     id: 'sdk.python',
